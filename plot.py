@@ -32,6 +32,67 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolb
 from matplotlib.ticker import FuncFormatter
 import matplotlib.dates as mdates
 
+# ---------------- ERROR LOGGING ----------------
+import logging
+import tempfile
+
+class ResilientFileHandler(logging.Handler):
+    """A logging handler that writes to a text file next to the script, but
+    rolls to a new file (trendviewer_error_2.log, _3.log, ...) if the current
+    one can't be opened or written to - e.g. because another process has it
+    locked. As a last resort it falls back to the system temp directory."""
+
+    def __init__(self, base_dir, base_name):
+        super().__init__()
+        self.base_dir = base_dir
+        self.base_name = base_name
+        self._stream = None
+        self.path = None
+        self._open_next()
+
+    def _candidate_paths(self):
+        yield os.path.join(self.base_dir, f"{self.base_name}.log")
+        for i in range(2, 21):
+            yield os.path.join(self.base_dir, f"{self.base_name}_{i}.log")
+        yield os.path.join(tempfile.gettempdir(), f"{self.base_name}_{os.getpid()}.log")
+
+    def _open_next(self):
+        if self._stream is not None:
+            try: self._stream.close()
+            except Exception: pass
+            self._stream = None
+        for path in self._candidate_paths():
+            if path == self.path:
+                continue  # that's the one that just failed - move on
+            try:
+                self._stream = open(path, "a", encoding="utf-8")
+                self.path = path
+                return True
+            except OSError:
+                continue
+        self.path = None
+        return False
+
+    def emit(self, record):
+        if self._stream is None and not self._open_next():
+            return
+        msg = self.format(record)
+        try:
+            self._stream.write(msg + "\n")
+            self._stream.flush()
+        except Exception:
+            if self._open_next():
+                try:
+                    self._stream.write(msg + "\n")
+                    self._stream.flush()
+                except Exception:
+                    pass
+
+_LOG_HANDLER = ResilientFileHandler(os.path.dirname(os.path.abspath(__file__)), "trendviewer_error")
+_LOG_HANDLER.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+logging.getLogger().addHandler(_LOG_HANDLER)
+logging.getLogger().setLevel(logging.ERROR)
+
 # ---------------- DOWNSAMPLE HELPER ----------------
 def downsample_indices(n, max_points=5000):
     if n <= max_points:
@@ -104,10 +165,12 @@ class TrendViewer:
         self.highlight_markers = []
         self.last_loaded_file = None
         self.loaded_files = {}         # path -> (df, is_elapsed), insertion-ordered
+        self.align_start_var = tk.BooleanVar(value=False)  # shift each file's start to 0 for overlap comparison
         self.time_is_elapsed = False   # True when Time column is numeric seconds starting at 0
         self._time_origin = None       # anchor Timestamp used to re-derive elapsed seconds
         self.derived_signals = {}
         self.all_signal_buttons = {}
+        self._legend_loc = {}          # axis key -> remembered (dragged) legend location
 
         # MA overlay state
         self.ma_overlays = {}
@@ -134,6 +197,7 @@ class TrendViewer:
         self._dragging    = False
         self._last_drag_x = None
 
+        root.report_callback_exception = self._log_callback_exception
         root.bind("<Print>", self.save_screenshot)
 
         # -------- Drop area --------
@@ -144,8 +208,17 @@ class TrendViewer:
         drop.dnd_bind("<<Drop>>", self.load_csv_dnd)
 
         # -------- Loaded files panel --------
-        self.files_frame = tk.Frame(root)
-        self.files_frame.pack(fill="x", padx=6, pady=(2, 0))
+        files_row = tk.Frame(root)
+        files_row.pack(fill="x", padx=6, pady=(2, 0))
+
+        self.files_frame = tk.Frame(files_row)
+        self.files_frame.pack(side="left", fill="x", expand=True)
+
+        tk.Checkbutton(files_row, text="Align each file's start to 0s (overlap comparison)",
+                        variable=self.align_start_var,
+                        command=self._rebuild_and_refresh
+                        ).pack(side="right", padx=4)
+
         self._refresh_files_panel()
 
         # -------- Time controls --------
@@ -426,6 +499,7 @@ class TrendViewer:
 
         self.canvas = FigureCanvasTkAgg(self.fig, master=root)
         self.canvas.get_tk_widget().pack(fill="both", expand=True)
+        self._install_safe_draw()
         self.toolbar = NavigationToolbar2Tk(self.canvas, root)
         self.toolbar.update()
 
@@ -628,6 +702,7 @@ class TrendViewer:
         try:
             result = evaluate_expression(expr, self.filtered_df)
         except Exception as ex:
+            self._log_error(f"Expression error evaluating '{expr}'", ex)
             messagebox.showerror("Expression error", str(ex)); return
         if len(result) != len(self.filtered_df):
             messagebox.showerror("Shape mismatch", f"Result length {len(result)} != {len(self.filtered_df)}"); return
@@ -671,6 +746,42 @@ class TrendViewer:
         txt.insert("1.0", help_text); txt.config(state="disabled"); txt.pack(fill="both", expand=True)
 
     # ================================================================
+    # ERROR LOGGING
+    # ================================================================
+    def _log_callback_exception(self, exc, val, tb):
+        """Installed as root.report_callback_exception - catches anything raised
+        inside a Tkinter/matplotlib callback that wasn't already handled locally."""
+        logging.error("Unhandled exception in callback", exc_info=(exc, val, tb))
+        try:
+            messagebox.showerror("Error", f"{val}\n\nDetails were written to:\n{_LOG_HANDLER.path}")
+        except Exception:
+            pass
+
+    def _install_safe_draw(self):
+        """Wrap the canvas draw so a single bad artist (e.g. a degenerate
+        tooltip arrow patch - a known matplotlib StopIteration bug) gets
+        dropped and the draw retried, instead of crashing on every idle
+        redraw until something happens to remove it."""
+        orig_draw = self.canvas.draw
+
+        def safe_draw(*args, **kwargs):
+            try:
+                return orig_draw(*args, **kwargs)
+            except Exception as e:
+                self._log_error("Draw failed - removing hover annotation and retrying", e)
+                self._remove_hover_annotation()
+                try:
+                    return orig_draw(*args, **kwargs)
+                except Exception as e2:
+                    self._log_error("Draw failed again after cleanup", e2)
+
+        self.canvas.draw = safe_draw
+
+    @staticmethod
+    def _log_error(context, exc):
+        logging.error(context, exc_info=exc)
+
+    # ================================================================
     # CSV LOAD
     # ================================================================
     def load_csv_dnd(self, event):
@@ -702,8 +813,23 @@ class TrendViewer:
     def _read_one_csv(self, path):
         """Read a single CSV and parse its Time column. Returns (df, is_elapsed)."""
         df = pd.read_csv(path)
-        if "Time" not in df.columns:
-            raise ValueError(f"'{os.path.basename(path)}' has no 'Time' column.")
+
+        # Accept "Time", "TimeStamp", "timeStamp", "timestamp", etc. — match
+        # case-insensitively against column 1 first, then any column, so the
+        # rest of the app can keep working with a single canonical "Time" name.
+        def _is_time_name(c):
+            return str(c).strip().lower() in ("time", "timestamp")
+
+        time_col = None
+        if len(df.columns) and _is_time_name(df.columns[0]):
+            time_col = df.columns[0]
+        else:
+            time_col = next((c for c in df.columns if _is_time_name(c)), None)
+        if time_col is None:
+            raise ValueError(f"'{os.path.basename(path)}' has no Time/TimeStamp column.")
+        if time_col != "Time":
+            df = df.rename(columns={time_col: "Time"})
+
         raw_time = df["Time"]
         numeric_time = pd.to_numeric(raw_time, errors="coerce")
         # If every Time value is numeric and the series starts at 0, treat it as
@@ -728,6 +854,7 @@ class TrendViewer:
             for p in paths:
                 self.loaded_files[p] = self._read_one_csv(p)  # (df, is_elapsed)
         except Exception as e:
+            self._log_error(f"Error loading CSV file(s): {paths}", e)
             messagebox.showerror("Error", str(e)); return
 
         self._rebuild_and_refresh()
@@ -768,10 +895,12 @@ class TrendViewer:
             return
 
         paths = list(self.loaded_files.keys())
+        align = self.align_start_var.get()
 
-        # Elapsed-time mode only applies when every loaded file is elapsed;
-        # a mix falls back to treating everything as absolute Time values.
-        self.time_is_elapsed = all(is_elapsed for _, is_elapsed in self.loaded_files.values())
+        # Elapsed-time mode applies when aligning (every file gets shifted to
+        # start at 0) or when every loaded file already uses elapsed seconds;
+        # a mix without alignment falls back to treating Time as absolute.
+        self.time_is_elapsed = align or all(is_elapsed for _, is_elapsed in self.loaded_files.values())
         self._time_origin = pd.Timestamp(0) if self.time_is_elapsed else None
 
         try:
@@ -779,6 +908,8 @@ class TrendViewer:
             for path in paths:
                 df, _ = self.loaded_files[path]
                 df = df.copy()
+                if align:
+                    df["Time"] = pd.Timestamp(0) + (df["Time"] - df["Time"].min())
                 stem = os.path.splitext(os.path.basename(path))[0]
                 if merged is None:
                     merged = df
@@ -794,6 +925,7 @@ class TrendViewer:
 
             self.df = merged.sort_values("Time").reset_index(drop=True)
         except Exception as e:
+            self._log_error("Error merging loaded CSV files", e)
             messagebox.showerror("Error", str(e)); return
 
         self.last_loaded_file = paths[0]
@@ -985,10 +1117,19 @@ class TrendViewer:
     # LEGEND
     # ================================================================
     def _update_legends(self):
-        for ax in (self.ax_main, self.ax_main_r, self.ax_roc, self.ax_roc_r):
+        for ax, key in ((self.ax_main, "main"), (self.ax_main_r, "main_r"),
+                         (self.ax_roc, "roc"), (self.ax_roc_r, "roc_r")):
+            old = ax.get_legend()
+            if old is not None:
+                try: self._legend_loc[key] = old._loc
+                except Exception: pass
+                old.remove()
+
             lines, _ = ax.get_legend_handles_labels()
-            if lines: ax.legend(fontsize=8, loc="upper left" if ax in (self.ax_main, self.ax_roc) else "upper right")
-            elif ax.get_legend(): ax.get_legend().remove()
+            if lines:
+                loc = self._legend_loc.get(key) or ("upper left" if ax in (self.ax_main, self.ax_roc) else "upper right")
+                leg = ax.legend(fontsize=8, loc=loc)
+                leg.set_draggable(True)
 
     # ================================================================
     # REDRAW SIGNALS
@@ -1078,11 +1219,16 @@ class TrendViewer:
     # ================================================================
     # CURSOR / HOVER
     # ================================================================
+    def _remove_hover_annotation(self):
+        ann = getattr(self, "hover_annotation", None)
+        if ann is not None:
+            try: ann.remove()
+            except Exception: pass
+        self.hover_annotation = None
+
     def update_cursor(self, event):
         if not event.inaxes or self.filtered_df is None:
-            if hasattr(self, "hover_annotation"):
-                try: self.hover_annotation.set_visible(False)
-                except: pass
+            self._remove_hover_annotation()
             self.canvas.draw_idle(); return
 
         x = event.xdata
@@ -1138,6 +1284,7 @@ class TrendViewer:
             if last_ann_y is None:
                 last_ann_sig = list(self.signal_axis_map.keys())[0]
                 last_ann_y   = self.filtered_df[last_ann_sig].iloc[idx]
+            self._remove_hover_annotation()
             self.hover_annotation = self.ax_main.annotate(
                 "\n\n".join(tooltip_lines),
                 xy=(self.filtered_df["Time"].iloc[idx], last_ann_y),
@@ -1195,9 +1342,21 @@ class TrendViewer:
             self.auto_adjust_yaxis(); self.update_stats_label()
         self.canvas.draw_idle()
 
+    def _point_in_legend(self, ax, event):
+        leg = ax.get_legend() if ax is not None else None
+        if leg is None: return False
+        try:
+            renderer = self.canvas.get_renderer()
+            if renderer is None: return False
+            return leg.get_window_extent(renderer).contains(event.x, event.y)
+        except Exception:
+            return False
+
     def start_pan(self, event):
         if event.button == 1 and event.inaxes in (self.ax_main, self.ax_roc,
                                                     self.ax_main_r, self.ax_roc_r):
+            if self._point_in_legend(event.inaxes, event):
+                return  # let the legend's own drag handler take this click
             self._rb_press_x  = event.x;  self._rb_press_y  = event.y
             self._rb_start_x  = event.xdata; self._rb_start_y  = event.ydata
             self._rb_start_ax = event.inaxes; self._rb_active = False

@@ -24,7 +24,7 @@ python trendviewer.py
 
 ## CSV Format
 
-The file must have a `Time` column. Two formats are supported:
+The file must have a time column — `Time`, `TimeStamp`, `timeStamp`, or `timestamp` are all accepted (matched case-insensitively, checked as column 1 first). Two value formats are supported:
 
 - **Calendar timestamps** — parsed with `pandas.to_datetime` (e.g. `2024-01-15 08:00:00`). Timezone-aware timestamps are converted to local time on load.
 - **Elapsed seconds** — if every value in `Time` is numeric and the column starts at `0`, it's treated as seconds elapsed rather than a calendar date. The chart axes, crosshair, and tooltip then show elapsed time (`0s`, `12.5s`, `1:02:03`) instead of a date.
@@ -59,6 +59,8 @@ Drag a CSV file onto the **"Drag CSV here"** bar at the top, or modify the scrip
 Elapsed-time mode only applies when **every** loaded file uses elapsed seconds — mixing an elapsed-time file with a calendar-timestamp file falls back to treating all `Time` values as absolute.
 
 Loaded files are listed as chips under the drop bar; click the **×** on a chip to remove that file and re-merge the rest. Removing the last file clears the chart.
+
+**Align each file's start to 0s** — check this box to shift every loaded file's own start time to `0`, regardless of when it was actually recorded, then re-merge. This turns on elapsed-time display and lets you overlay runs captured on different days (or with completely different absolute timestamps) so they line up from their respective starting points for direct comparison. Unchecking it restores each file's original Time values.
 
 ### Time Range Filter
 
@@ -198,6 +200,10 @@ diff(Temperature) / diff(Time)   ← use the ROC subplot instead
 
 Rubber-band zoom: drag a rectangle to zoom both axes simultaneously. If you drag only horizontally (no vertical movement), the y-axis auto-adjusts to the data in the new view. If you include a vertical drag, the y-axis is set to exactly the height you drew.
 
+### Legend
+
+Each plot's legend (listing active signals) can be dragged anywhere within its axes — click and drag the legend box itself to reposition it. Its position is remembered when signals are toggled on/off, so it stays out of the way once you've moved it.
+
 ### Cursor and Tooltip
 
 Moving the mouse over the chart:
@@ -238,3 +244,11 @@ The title of each subplot shows the signal name, sample count, estimated sample 
 ## Screenshot
 
 Press the **Print Screen** key while the app is focused to save a 300 dpi PNG of the current chart to the same folder as the loaded CSV file. The filename includes a timestamp: `trend_capture_YYYYMMDD_HHMMSS.png`.
+
+---
+
+## Error Logging
+
+Errors are written to `trendviewer_error.log`, a plain text file created next to `plot.py`, with a timestamp and full traceback for each entry. This covers both errors caught by the app's own dialogs (e.g. a bad CSV, an invalid expression) and anything unexpected raised elsewhere in the interface — nothing needs to be reproduced live to diagnose it after the fact.
+
+If that file is locked or otherwise can't be written to (e.g. another process has it open), logging automatically rolls over to `trendviewer_error_2.log`, then `_3.log`, and so on next to the script, falling back to the system temp folder as a last resort — so a locked log file never blocks error reporting or crashes the app.
